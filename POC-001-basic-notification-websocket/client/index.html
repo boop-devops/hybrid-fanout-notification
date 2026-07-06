@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>POC-001 — Push Notification qua WebSocket</title>
+<style>
+  :root { color-scheme: light dark; }
+  body {
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    max-width: 640px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5;
+  }
+  h1 { font-size: 1.3rem; }
+  .status { display: inline-flex; align-items: center; gap: .5rem; font-size: .9rem; }
+  .dot { width: .65rem; height: .65rem; border-radius: 50%; background: gray; }
+  .dot.connected { background: #2e9e44; }
+  .dot.disconnected { background: #c0392b; }
+  fieldset { margin: 1.2rem 0; border: 1px solid #8884; border-radius: 8px; }
+  legend { font-size: .85rem; opacity: .8; padding: 0 .4rem; }
+  form { display: flex; gap: .5rem; }
+  input[type=text] { flex: 1; padding: .5rem .6rem; border: 1px solid #8886; border-radius: 6px; }
+  button { padding: .5rem .9rem; border: none; border-radius: 6px; background: #3467d6; color: #fff; cursor: pointer; }
+  button:hover { opacity: .9; }
+  #error { color: #c0392b; font-size: .85rem; min-height: 1.2em; margin: .3rem 0 0; }
+  ul { list-style: none; padding: 0; }
+  li { padding: .55rem .7rem; margin: .4rem 0; border: 1px solid #8884; border-radius: 8px; }
+  li time { display: block; font-size: .75rem; opacity: .65; }
+  #empty { opacity: .6; font-size: .9rem; }
+</style>
+</head>
+<body>
+  <h1>POC-001 — Push Notification qua WebSocket</h1>
+
+  <p class="status">
+    <span id="dot" class="dot"></span>
+    <span id="statusText">Đang kết nối…</span>
+  </p>
+
+  <!-- Mô phỏng Notification Producer (03-use-cases mục 2.2).
+       Trong thực tế Producer là hệ thống khác gọi POST /notifications;
+       form này chỉ để demo thuận tiện — User không phải người tạo Notification. -->
+  <fieldset>
+    <legend>Notification Producer (mô phỏng)</legend>
+    <form id="producerForm">
+      <input type="text" id="message" placeholder="Nội dung notification…" autocomplete="off">
+      <button type="submit">POST /notifications</button>
+    </form>
+    <p id="error"></p>
+  </fieldset>
+
+  <h2 style="font-size:1.05rem">Notification nhận được (real-time)</h2>
+  <p id="empty">Chưa có notification nào. Kết nối được giữ mở — không polling.</p>
+  <ul id="list"></ul>
+
+<script>
+"use strict";
+
+const dot = document.getElementById("dot");
+const statusText = document.getElementById("statusText");
+const list = document.getElementById("list");
+const empty = document.getElementById("empty");
+const form = document.getElementById("producerForm");
+const messageInput = document.getElementById("message");
+const errorEl = document.getElementById("error");
+
+// UC-001: thiết lập WebSocket connection.
+// POC-001 KHÔNG auto-reconnect — Reconnect Flow thuộc POC-005.
+const wsURL = (location.protocol === "https:" ? "wss" : "ws") + "://" + location.host + "/ws";
+const ws = new WebSocket(wsURL);
+
+ws.onopen = () => {
+  dot.className = "dot connected";
+  statusText.textContent = "Đã kết nối (" + wsURL + ")";
+};
+
+ws.onclose = () => {
+  dot.className = "dot disconnected";
+  statusText.textContent = "Mất kết nối — tải lại trang để kết nối lại (reconnect: POC-005)";
+};
+
+// UC-004: nhận Notification. Mọi message là Envelope {type, data}.
+ws.onmessage = (event) => {
+  let envelope;
+  try {
+    envelope = JSON.parse(event.data);
+  } catch {
+    return;
+  }
+  if (envelope.type !== "notification") return; // type khác: POC sau
+
+  const n = envelope.data;
+  const li = document.createElement("li");
+
+  const text = document.createElement("span");
+  text.textContent = n.message;
+
+  const time = document.createElement("time");
+  time.dateTime = n.createdAt;
+  time.textContent = n.id + " · " + new Date(n.createdAt).toLocaleTimeString("vi-VN");
+
+  li.appendChild(text);
+  li.appendChild(time);
+  list.prepend(li); // UC-006: hiển thị ngay, không refresh
+  empty.hidden = true;
+};
+
+// Mô phỏng UC-002: Producer tạo Notification qua REST API.
+form.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  errorEl.textContent = "";
+  try {
+    const res = await fetch("/notifications", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: messageInput.value }),
+    });
+    if (res.status === 201) {
+      messageInput.value = "";
+      return; // notification sẽ về qua WebSocket
+    }
+    const body = await res.json().catch(() => ({}));
+    errorEl.textContent = "Lỗi " + res.status + ": " + (body.error || "UNKNOWN");
+  } catch (err) {
+    errorEl.textContent = "Không gọi được API: " + err;
+  }
+});
+</script>
+</body>
+</html>

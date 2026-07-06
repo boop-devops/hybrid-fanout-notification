@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>POC-002 — Fan-out Strategy</title>
+<style>
+  :root { color-scheme: light dark; }
+  body {
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    max-width: 680px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5;
+  }
+  h1 { font-size: 1.25rem; }
+  .status { display: inline-flex; align-items: center; gap: .5rem; font-size: .9rem; }
+  .dot { width: .65rem; height: .65rem; border-radius: 50%; background: gray; }
+  .dot.connected { background: #2e9e44; }
+  .dot.disconnected { background: #c0392b; }
+  fieldset { margin: 1rem 0; border: 1px solid #8884; border-radius: 8px; }
+  legend { font-size: .85rem; opacity: .8; padding: 0 .4rem; }
+  form { display: flex; gap: .5rem; flex-wrap: wrap; }
+  input[type=text] { flex: 1; min-width: 140px; padding: .5rem .6rem; border: 1px solid #8886; border-radius: 6px; }
+  button { padding: .5rem .9rem; border: none; border-radius: 6px; background: #3467d6; color: #fff; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  .hint { font-size: .78rem; opacity: .65; margin: .35rem 0 0; }
+  .err { color: #c0392b; font-size: .85rem; min-height: 1.1em; margin: .3rem 0 0; }
+  ul { list-style: none; padding: 0; }
+  li { padding: .55rem .7rem; margin: .4rem 0; border: 1px solid #8884; border-radius: 8px; }
+  li time { display: block; font-size: .75rem; opacity: .65; }
+  .tag { font-size: .7rem; padding: .1rem .45rem; border-radius: 999px; background: #3467d622; margin-left: .4rem; }
+  .tag.bc { background: #c0392b22; }
+  #empty { opacity: .6; font-size: .9rem; }
+</style>
+</head>
+<body>
+  <h1>POC-002 — Selective Fan-out qua WebSocket</h1>
+
+  <!-- UC-001: kết nối kèm định danh -->
+  <fieldset>
+    <legend>Kết nối (FR-001: /ws?userId=)</legend>
+    <form id="connectForm">
+      <input type="text" id="userId" placeholder="userId của bạn (vd: b)" autocomplete="off">
+      <button type="submit" id="connectBtn">Kết nối</button>
+    </form>
+    <p class="status" style="margin:.6rem 0 0">
+      <span id="dot" class="dot"></span>
+      <span id="statusText">Chưa kết nối — nhập userId trước</span>
+    </p>
+    <p class="hint">Mở nhiều tab với cùng userId để thử multi-device. Reconnect: POC-005.</p>
+  </fieldset>
+
+  <!-- Mô phỏng Producer: seed + đăng post -->
+  <fieldset>
+    <legend>Producer (mô phỏng) — seed rồi đăng Post</legend>
+    <form id="seedForm">
+      <input type="text" id="seedAuthor" placeholder="authorId (vd: celeb-01)" autocomplete="off">
+      <input type="text" id="seedFollowers" placeholder="followerIds, phẩy (vd: b,c)" autocomplete="off">
+      <button type="submit">Seed follow</button>
+    </form>
+    <p class="err" id="seedErr"></p>
+    <form id="postForm" style="margin-top:.5rem">
+      <input type="text" id="postAuthor" placeholder="authorId" autocomplete="off">
+      <input type="text" id="postContent" placeholder="Nội dung bài đăng…" autocomplete="off">
+      <button type="submit">POST /posts</button>
+    </form>
+    <p class="err" id="postErr"></p>
+    <p class="hint" id="postInfo"></p>
+  </fieldset>
+
+  <!-- Baseline broadcast POC-001 -->
+  <fieldset>
+    <legend>Baseline broadcast (POC-001 — mọi connection đều nhận)</legend>
+    <form id="broadcastForm">
+      <input type="text" id="bcMessage" placeholder="Message broadcast…" autocomplete="off">
+      <button type="submit">POST /notifications</button>
+    </form>
+    <p class="err" id="bcErr"></p>
+  </fieldset>
+
+  <h2 style="font-size:1.05rem">Notification nhận được</h2>
+  <p id="empty">Chưa có gì. Chỉ notification có recipientId = userId của bạn (hoặc broadcast) mới tới đây.</p>
+  <ul id="list"></ul>
+
+<script>
+"use strict";
+
+const $ = (id) => document.getElementById(id);
+let ws = null;
+
+// UC-001: kết nối kèm định danh — selective delivery cần biết bạn là ai.
+$("connectForm").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const userId = $("userId").value.trim();
+  if (!userId || ws) return;
+
+  const url = (location.protocol === "https:" ? "wss" : "ws")
+    + "://" + location.host + "/ws?userId=" + encodeURIComponent(userId);
+  ws = new WebSocket(url);
+
+  ws.onopen = () => {
+    $("dot").className = "dot connected";
+    $("statusText").textContent = "Online: " + userId;
+    $("connectBtn").disabled = true;
+    $("userId").disabled = true;
+  };
+
+  ws.onclose = () => {
+    $("dot").className = "dot disconnected";
+    $("statusText").textContent = "Mất kết nối — tải lại trang (reconnect: POC-005)";
+    ws = null;
+  };
+
+  // UC-005: mọi message là Envelope {type, data}.
+  ws.onmessage = (event) => {
+    let env;
+    try { env = JSON.parse(event.data); } catch { return; }
+    if (env.type !== "notification") return;
+
+    const n = env.data;
+    const li = document.createElement("li");
+
+    const text = document.createElement("span");
+    text.textContent = n.message;
+    li.appendChild(text);
+
+    const tag = document.createElement("span");
+    if (n.recipientId) {                 // selective (POC-002)
+      tag.className = "tag";
+      tag.textContent = "→ " + n.recipientId;
+    } else {                             // baseline broadcast (POC-001)
+      tag.className = "tag bc";
+      tag.textContent = "broadcast";
+    }
+    li.appendChild(tag);
+
+    const time = document.createElement("time");
+    time.dateTime = n.createdAt;
+    time.textContent = (n.postId ? "post " + n.postId.slice(0, 8) + " · " : "")
+      + new Date(n.createdAt).toLocaleTimeString("vi-VN");
+    li.appendChild(time);
+
+    $("list").prepend(li);
+    $("empty").hidden = true;
+  };
+});
+
+// UC-002: seed follow graph.
+$("seedForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  $("seedErr").textContent = "";
+  const followerIds = $("seedFollowers").value
+    .split(",").map(s => s.trim()).filter(Boolean);
+  try {
+    const res = await fetch("/admin/seed", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ authorId: $("seedAuthor").value.trim(), followerIds }),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) { $("seedErr").textContent = "Lỗi " + res.status + ": " + (body.error || ""); return; }
+    $("seedErr").textContent = "";
+    $("postInfo").textContent = "Đã seed: " + body.authorId + " có " + body.totalFollowers + " follower.";
+  } catch (err) { $("seedErr").textContent = "Không gọi được API: " + err; }
+});
+
+// UC-003: đăng Post → fan-out.
+$("postForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  $("postErr").textContent = "";
+  try {
+    const res = await fetch("/posts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        authorId: $("postAuthor").value.trim(),
+        content: $("postContent").value,
+      }),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (res.status !== 202) { $("postErr").textContent = "Lỗi " + res.status + ": " + (body.error || ""); return; }
+    $("postContent").value = "";
+    $("postInfo").textContent = "202 Accepted — fan-out tới " + body.followers
+      + " follower (strategy: " + body.strategy + "). 202 ≠ đã giao.";
+  } catch (err) { $("postErr").textContent = "Không gọi được API: " + err; }
+});
+
+// Baseline broadcast (FR-009).
+$("broadcastForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  $("bcErr").textContent = "";
+  try {
+    const res = await fetch("/notifications", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: $("bcMessage").value }),
+    });
+    if (res.status === 201) { $("bcMessage").value = ""; return; }
+    const body = await res.json().catch(() => ({}));
+    $("bcErr").textContent = "Lỗi " + res.status + ": " + (body.error || "");
+  } catch (err) { $("bcErr").textContent = "Không gọi được API: " + err; }
+});
+</script>
+</body>
+</html>

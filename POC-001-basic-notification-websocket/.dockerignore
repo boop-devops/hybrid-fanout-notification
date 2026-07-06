@@ -1,0 +1,10 @@
+# Giữ build context nhỏ — chỉ những gì cần để build binary + client demo
+.git
+docs/
+tests/
+scripts/
+*.md
+Dockerfile
+docker-compose.yml
+.dockerignore
+**/.gitkeep

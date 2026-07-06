@@ -1,0 +1,28 @@
+# POC-002 — chạy toàn hệ thống bằng một lệnh: docker compose up
+# Đổi chiến lược fan-out không cần rebuild:
+#   FANOUT_STRATEGY=direct docker compose up
+
+name: poc-002-fanout
+
+services:
+  notification-server:
+    build:
+      context: .
+    image: poc-002-notification-server:0.1.0
+    container_name: poc-002-notification-server
+    init: true
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      PORT: "8080"
+      FANOUT_STRATEGY: "${FANOUT_STRATEGY:-queued}" # direct | queued (Decision 9/10)
+      WORKER_COUNT: "${WORKER_COUNT:-4}"
+      QUEUE_SIZE: "${QUEUE_SIZE:-1024}"
+      BATCH_SIZE: "${BATCH_SIZE:-500}"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s

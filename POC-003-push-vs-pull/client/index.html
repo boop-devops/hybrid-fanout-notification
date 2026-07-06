@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>POC-003 — Push-on-Write vs Pull-on-Read</title>
+<style>
+  :root { color-scheme: light dark; }
+  body {
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    max-width: 680px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5;
+  }
+  h1 { font-size: 1.25rem; }
+  .status { display: inline-flex; align-items: center; gap: .5rem; font-size: .9rem; }
+  .dot { width: .65rem; height: .65rem; border-radius: 50%; background: gray; }
+  .dot.connected { background: #2e9e44; }
+  .dot.disconnected { background: #c0392b; }
+  fieldset { margin: 1rem 0; border: 1px solid #8884; border-radius: 8px; }
+  legend { font-size: .85rem; opacity: .8; padding: 0 .4rem; }
+  form { display: flex; gap: .5rem; flex-wrap: wrap; }
+  input[type=text] { flex: 1; min-width: 120px; padding: .5rem .6rem; border: 1px solid #8886; border-radius: 6px; }
+  input.short { flex: 0 1 130px; min-width: 100px; }
+  button { padding: .5rem .9rem; border: none; border-radius: 6px; background: #3467d6; color: #fff; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  button.ghost { background: transparent; color: inherit; border: 1px solid #8886; }
+  .hint { font-size: .78rem; opacity: .65; margin: .35rem 0 0; }
+  .err { color: #c0392b; font-size: .85rem; min-height: 1.1em; margin: .3rem 0 0; }
+  ul { list-style: none; padding: 0; }
+  li { padding: .55rem .7rem; margin: .4rem 0; border: 1px solid #8884; border-radius: 8px; }
+  li time { display: block; font-size: .75rem; opacity: .65; }
+  .tag { font-size: .7rem; padding: .1rem .45rem; border-radius: 999px; background: #3467d622; margin-left: .4rem; }
+  .tag.pull { background: #8e44ad22; }
+  .tag.bc { background: #c0392b22; }
+  #empty { opacity: .6; font-size: .9rem; }
+</style>
+</head>
+<body>
+  <h1>POC-003 — Hybrid: Push-on-Write vs Pull-on-Read</h1>
+
+  <!-- UC-001: kết nối kèm định danh (đường push) -->
+  <fieldset>
+    <legend>Kết nối WebSocket (đường push — real-time)</legend>
+    <form id="connectForm">
+      <input type="text" id="userId" placeholder="userId của bạn (vd: b)" autocomplete="off">
+      <button type="submit" id="connectBtn">Kết nối</button>
+    </form>
+    <p class="status" style="margin:.6rem 0 0">
+      <span id="dot" class="dot"></span>
+      <span id="statusText">Chưa kết nối — nhập userId trước</span>
+    </p>
+    <p class="hint">Author dưới ngưỡng: notification đến đây NGAY khi đăng. Post của celebrity KHÔNG bao giờ qua kênh này — dùng khu Pull bên dưới.</p>
+  </fieldset>
+
+  <!-- UC-006: pull-on-read -->
+  <fieldset>
+    <legend>Pull (đường pull — GET /notifications, client giữ cursor)</legend>
+    <form id="pullForm">
+      <button type="submit" id="pullBtn" disabled>Kéo thông báo</button>
+      <button type="button" id="resetCursor" class="ghost" disabled>Reset cursor</button>
+    </form>
+    <p class="hint" id="pullInfo">Cursor hiện tại: 0 — kết nối (hoặc nhập userId) rồi bấm kéo. Tự kéo một lần khi kết nối.</p>
+    <p class="err" id="pullErr"></p>
+  </fieldset>
+
+  <!-- Mô phỏng Producer: seed + đăng post -->
+  <fieldset>
+    <legend>Producer (mô phỏng) — seed rồi đăng Post</legend>
+    <form id="seedForm">
+      <input type="text" id="seedAuthor" class="short" placeholder="authorId" autocomplete="off">
+      <input type="text" id="seedCount" class="short" placeholder="follower giả (vd: 2000)" autocomplete="off">
+      <input type="text" id="seedFollowers" placeholder="followerIds, phẩy (vd: b,c)" autocomplete="off">
+      <button type="submit">Seed follow</button>
+    </form>
+    <p class="err" id="seedErr"></p>
+    <form id="postForm" style="margin-top:.5rem">
+      <input type="text" id="postAuthor" class="short" placeholder="authorId" autocomplete="off">
+      <input type="text" id="postContent" placeholder="Nội dung bài đăng…" autocomplete="off">
+      <button type="submit">POST /posts</button>
+    </form>
+    <p class="err" id="postErr"></p>
+    <p class="hint" id="postInfo">Seed ≥ ngưỡng (mặc định 1000) follower giả để author thành celebrity → route pull.</p>
+  </fieldset>
+
+  <!-- Baseline broadcast POC-001 -->
+  <fieldset>
+    <legend>Baseline broadcast (POC-001 — mọi connection đều nhận)</legend>
+    <form id="broadcastForm">
+      <input type="text" id="bcMessage" placeholder="Message broadcast…" autocomplete="off">
+      <button type="submit">POST /notifications</button>
+    </form>
+    <p class="err" id="bcErr"></p>
+  </fieldset>
+
+  <h2 style="font-size:1.05rem">Notification nhận được</h2>
+  <p id="empty">Chưa có gì. Real-time (push) hiện ngay; của celebrity phải bấm "Kéo thông báo" (pull).</p>
+  <ul id="list"></ul>
+
+<script>
+"use strict";
+
+const $ = (id) => document.getElementById(id);
+let ws = null;
+let cursor = 0; // Decision 17: CLIENT giữ cursor — server stateless.
+
+function renderItem(n, kind, seq) {
+  const li = document.createElement("li");
+
+  const text = document.createElement("span");
+  text.textContent = n.message;
+  li.appendChild(text);
+
+  const tag = document.createElement("span");
+  if (kind === "pull") {
+    tag.className = "tag pull";
+    tag.textContent = "pull · seq " + seq;
+  } else if (n.recipientId) {          // push selective (POC-002/003)
+    tag.className = "tag";
+    tag.textContent = "push → " + n.recipientId;
+  } else {                             // baseline broadcast (POC-001)
+    tag.className = "tag bc";
+    tag.textContent = "broadcast";
+  }
+  li.appendChild(tag);
+
+  const time = document.createElement("time");
+  time.dateTime = n.createdAt;
+  time.textContent = (n.postId ? "post " + n.postId.slice(0, 8) + " · " : "")
+    + new Date(n.createdAt).toLocaleTimeString("vi-VN");
+  li.appendChild(time);
+
+  $("list").prepend(li);
+  $("empty").hidden = true;
+}
+
+// UC-006: pull-on-read — notification của celebrity tính tại thời điểm đọc.
+async function doPull() {
+  const userId = $("userId").value.trim();
+  if (!userId) { $("pullErr").textContent = "Nhập userId trước."; return; }
+  $("pullErr").textContent = "";
+  try {
+    const res = await fetch("/notifications?userId=" + encodeURIComponent(userId)
+      + "&afterSeq=" + cursor);
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) { $("pullErr").textContent = "Lỗi " + res.status + ": " + (body.error || ""); return; }
+
+    for (const it of body.items) renderItem(it.notification, "pull", it.seq);
+    cursor = body.nextCursor;
+    $("pullInfo").textContent = "Cursor hiện tại: " + cursor
+      + " — nhận " + body.items.length + " item"
+      + (body.hasMore ? " (còn nữa — bấm kéo tiếp)" : "");
+  } catch (err) { $("pullErr").textContent = "Không gọi được API: " + err; }
+}
+
+$("pullForm").addEventListener("submit", (e) => { e.preventDefault(); doPull(); });
+$("resetCursor").addEventListener("click", () => {
+  cursor = 0;
+  $("pullInfo").textContent = "Cursor hiện tại: 0 — pull lại từ đầu (sẽ thấy lại item cũ; dedup theo postId nếu cần).";
+});
+
+// UC-001: kết nối kèm định danh — đường push cần biết bạn là ai.
+$("connectForm").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const userId = $("userId").value.trim();
+  if (!userId || ws) return;
+
+  const url = (location.protocol === "https:" ? "wss" : "ws")
+    + "://" + location.host + "/ws?userId=" + encodeURIComponent(userId);
+  ws = new WebSocket(url);
+
+  ws.onopen = () => {
+    $("dot").className = "dot connected";
+    $("statusText").textContent = "Online: " + userId;
+    $("connectBtn").disabled = true;
+    $("userId").disabled = true;
+    $("pullBtn").disabled = false;
+    $("resetCursor").disabled = false;
+    doPull(); // mở app = pull một lần (UC-006 trigger tự nhiên)
+  };
+
+  ws.onclose = () => {
+    $("dot").className = "dot disconnected";
+    $("statusText").textContent = "Mất kết nối — tải lại trang (reconnect: POC-005)";
+    ws = null;
+  };
+
+  // UC-007: mọi message trên WS là Envelope {type, data} — CHỈ route push.
+  ws.onmessage = (event) => {
+    let env;
+    try { env = JSON.parse(event.data); } catch { return; }
+    if (env.type !== "notification") return;
+    renderItem(env.data, "push");
+  };
+});
+
+// UC-002: seed follow graph (thêm ô follower giả để tạo celebrity).
+$("seedForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  $("seedErr").textContent = "";
+  const followerIds = $("seedFollowers").value
+    .split(",").map(s => s.trim()).filter(Boolean);
+  const payload = { authorId: $("seedAuthor").value.trim(), followerIds };
+  const count = parseInt($("seedCount").value.trim(), 10);
+  if (!isNaN(count) && count > 0) payload.followers = count;
+  try {
+    const res = await fetch("/admin/seed", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) { $("seedErr").textContent = "Lỗi " + res.status + ": " + (body.error || ""); return; }
+    $("postInfo").textContent = "Đã seed: " + body.authorId + " có "
+      + body.totalFollowers + " follower.";
+  } catch (err) { $("seedErr").textContent = "Không gọi được API: " + err; }
+});
+
+// UC-003: đăng Post → RoutePolicy quyết định push/pull.
+$("postForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  $("postErr").textContent = "";
+  try {
+    const res = await fetch("/posts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        authorId: $("postAuthor").value.trim(),
+        content: $("postContent").value,
+      }),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (res.status !== 202) { $("postErr").textContent = "Lỗi " + res.status + ": " + (body.error || ""); return; }
+    $("postContent").value = "";
+    $("postInfo").textContent = "202 — route: " + body.route.toUpperCase()
+      + " (" + body.followers + " follower"
+      + (body.route === "push" ? ", strategy " + body.strategy + "). Follower online nhận ngay."
+      : "). Không fan-out — follower bấm Kéo để thấy.");
+  } catch (err) { $("postErr").textContent = "Không gọi được API: " + err; }
+});
+
+// Baseline broadcast (kế thừa).
+$("broadcastForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  $("bcErr").textContent = "";
+  try {
+    const res = await fetch("/notifications", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: $("bcMessage").value }),
+    });
+    if (res.status === 201) { $("bcMessage").value = ""; return; }
+    const body = await res.json().catch(() => ({}));
+    $("bcErr").textContent = "Lỗi " + res.status + ": " + (body.error || "");
+  } catch (err) { $("bcErr").textContent = "Không gọi được API: " + err; }
+});
+</script>
+</body>
+</html>

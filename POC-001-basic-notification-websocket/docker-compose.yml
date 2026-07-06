@@ -1,0 +1,24 @@
+# POC-001 — chạy toàn hệ thống bằng một lệnh: docker compose up
+# (NFR-006, 06-architecture Decision 8)
+
+name: poc-001-notification
+
+services:
+  notification-server:
+    build:
+      context: .
+    # Tag semantic — tránh :latest (best practice)
+    image: poc-001-notification-server:0.1.0
+    container_name: poc-001-notification-server
+    init: true # PID 1 xử lý signal/zombie process đúng cách
+    restart: unless-stopped
+    ports:
+      - "8080:8080" # host:container — đổi host port tại đây nếu 8080 bận
+    environment:
+      PORT: "8080"
+    healthcheck: # TC-007: container phải healthy (10-poc-validation)
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s

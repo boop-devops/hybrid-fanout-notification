@@ -1,0 +1,4 @@
+# Build artifacts
+/server
+*.test
+coverage.out

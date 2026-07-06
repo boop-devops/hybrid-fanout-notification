@@ -1,0 +1,35 @@
+# POC-003 — chạy toàn hệ thống bằng một lệnh: docker compose up
+# Đổi ngưỡng hybrid / strategy đường push không cần rebuild:
+#   FANOUT_THRESHOLD=50 docker compose up
+#   FANOUT_STRATEGY=direct docker compose up
+
+name: poc-003-push-vs-pull
+
+services:
+  notification-server:
+    build:
+      context: .
+    image: poc-003-notification-server:0.1.0
+    container_name: poc-003-notification-server
+    init: true
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      PORT: "8080"
+      # --- đường push (kế thừa POC-002, Decision 9/10) ---
+      FANOUT_STRATEGY: "${FANOUT_STRATEGY:-queued}" # direct | queued
+      WORKER_COUNT: "${WORKER_COUNT:-4}"
+      QUEUE_SIZE: "${QUEUE_SIZE:-1024}"
+      BATCH_SIZE: "${BATCH_SIZE:-500}"
+      # --- hybrid push/pull (POC-003, Decision 14/16/17) ---
+      FANOUT_THRESHOLD: "${FANOUT_THRESHOLD:-1000}"   # ≥ ngưỡng → route pull
+      POST_STORE_CAP: "${POST_STORE_CAP:-100}"        # retention per author
+      PULL_LIMIT_DEFAULT: "${PULL_LIMIT_DEFAULT:-50}"
+      PULL_LIMIT_MAX: "${PULL_LIMIT_MAX:-200}"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
